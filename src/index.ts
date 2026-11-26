@@ -964,7 +964,17 @@ server.tool(
 const BRIDGE_NOT_RESPONDING =
   "After Effects didn't respond in time. Check that the MCP Bridge Auto panel is open in After Effects with \"Auto-run commands\" ticked.";
 
-async function runBridgeCommand(command: string, args: Record<string, unknown>, timeoutMs = 20000) {
+// The bridge has a single command file and a single result file, so commands sent
+// at the same time would overwrite each other. Run them one after another instead.
+let bridgeQueue: Promise<unknown> = Promise.resolve();
+
+function runBridgeCommand(command: string, args: Record<string, unknown>, timeoutMs = 20000) {
+  const run = bridgeQueue.then(() => runBridgeCommandNow(command, args, timeoutMs));
+  bridgeQueue = run.catch(() => undefined);
+  return run;
+}
+
+async function runBridgeCommandNow(command: string, args: Record<string, unknown>, timeoutMs: number) {
   clearResultsFile();
   writeCommandFile(command, args);
   const result = await waitForBridgeResult(command, timeoutMs, 250);

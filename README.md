@@ -218,7 +218,7 @@ You can animate layers with:
 
 ### 🏗 Build tools
 
-These tools address comps, layers and solids by **name or id** (not project-panel index), and wait for After Effects to finish, returning the result directly (no `get-results` call needed). Each change is a single undo step.
+These tools address comps, layers and solids by **name or id** (not project-panel index), and wait for After Effects to finish, returning the result directly (no `get-results` call needed). Each change is a single undo step. Calls made at the same time are queued and sent to After Effects one at a time, since the bridge handles a single command at once.
 
 | Command                     | Description                            |
 |-----------------------------|----------------------------------------|
