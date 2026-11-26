@@ -91,6 +91,10 @@ async function waitForBridgeResult(expectedCommand?: string, timeoutMs: number =
             if (!expectedCommand || parsed._commandExecuted === expectedCommand) {
               return content;
             }
+            // Errors thrown inside the panel's executeCommand are written without _commandExecuted
+            if (parsed.status === "error" && parsed.command === expectedCommand) {
+              return content;
+            }
           } catch {
             // not JSON yet; continue polling
           }
@@ -945,6 +949,173 @@ server.tool(
     }
   }
 );
+
+// --- BEGIN BUILD TOOLS (comps, layer sources, solids, render queue, script files) ---
+// These tools wait for After Effects to finish and return its result directly,
+// so there's no need to call get-results afterwards.
+
+const BRIDGE_NOT_RESPONDING =
+  "After Effects didn't respond in time. Check that the MCP Bridge Auto panel is open in After Effects with \"Auto-run commands\" ticked.";
+
+async function runBridgeCommand(command: string, args: Record<string, unknown>, timeoutMs = 20000) {
+  clearResultsFile();
+  writeCommandFile(command, args);
+  const result = await waitForBridgeResult(command, timeoutMs, 250);
+  let isError = false;
+  let text = result;
+  try {
+    const parsed = JSON.parse(result);
+    if (parsed.status === "error" || parsed.error) isError = true;
+    if (typeof parsed.error === "string" && parsed.error.startsWith("Timed out")) {
+      text = JSON.stringify({ ...parsed, hint: BRIDGE_NOT_RESPONDING }, null, 2);
+    }
+  } catch {
+    // leave as-is
+  }
+  return { content: [{ type: "text" as const, text }], isError };
+}
+
+const ColorSchema = z
+  .union([
+    z.string().regex(/^#?[0-9a-fA-F]{6}$/, "Use a hex colour like #6B5B95"),
+    z.array(z.number().min(0).max(255)).length(3)
+  ])
+  .describe("Colour as hex (\"#6B5B95\"), as [r, g, b] from 0 to 1, or as [r, g, b] from 0 to 255.");
+
+function toAEColor(c: string | number[]): [number, number, number] {
+  if (typeof c === "string") {
+    const hex = c.replace("#", "");
+    return [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16) / 255) as [number, number, number];
+  }
+  const scale = c.some(v => v > 1) ? 255 : 1;
+  return c.map(v => Math.min(1, Math.max(0, v / scale))) as [number, number, number];
+}
+
+const CompRef = {
+  compName: z.string().optional().describe("Composition name (must be unique in the project)."),
+  compId: z.number().int().optional().describe("Composition id, from list-compositions or get-layer-info. Use when names aren't unique.")
+};
+
+server.tool(
+  "get-layer-info",
+  "List the layers of a composition, including each layer's source (comp, solid or footage) and solid colours. Defaults to the active composition.",
+  { ...CompRef },
+  async (args) => runBridgeCommand("getLayerInfo", args)
+);
+
+server.tool(
+  "duplicate-composition",
+  "Duplicate a composition (with all its layers, transforms and effects) under a new name. If a comp with the new name already exists it is returned instead, unless skipIfExists is false.",
+  {
+    ...CompRef,
+    newName: z.string().optional().describe("Name for the duplicate."),
+    folderName: z.string().optional().describe("Project folder to put the duplicate in (created if missing). Defaults to the source comp's folder."),
+    skipIfExists: z.boolean().optional().describe("Default true: don't duplicate if a comp called newName already exists.")
+  },
+  async (args) => runBridgeCommand("duplicateComposition", args)
+);
+
+server.tool(
+  "replace-layer-source",
+  "Swap a layer's source for another composition or footage item (like Alt/Option-dragging in After Effects), keeping the layer's transforms, effects and timing.",
+  {
+    ...CompRef,
+    layerIndex: z.number().int().positive().optional().describe("1-based layer index."),
+    layerName: z.string().optional().describe("Layer name, if not using layerIndex."),
+    sourceName: z.string().optional().describe("Name of the comp or footage item to use."),
+    sourceId: z.number().int().optional().describe("Id of the comp or footage item to use."),
+    fixExpressions: z.boolean().optional().describe("Update expressions that refer to the old source name. Default false.")
+  },
+  async (args) => runBridgeCommand("replaceLayerSource", args)
+);
+
+server.tool(
+  "create-solid",
+  "Create a solid in the project (not placed in any comp), e.g. to swap into a layer with replace-layer-source. An existing solid with the same name is reused unless reuseExisting is false.",
+  {
+    name: z.string().describe("Solid name."),
+    color: ColorSchema,
+    width: z.number().int().positive().optional().describe("Width in pixels. Defaults to the active comp's width, or 1920."),
+    height: z.number().int().positive().optional().describe("Height in pixels. Defaults to the active comp's height, or 1080."),
+    pixelAspect: z.number().positive().optional().describe("Pixel aspect ratio. Default 1."),
+    folderName: z.string().optional().describe("Project folder to put it in. Defaults to After Effects' Solids folder."),
+    reuseExisting: z.boolean().optional().describe("Default true.")
+  },
+  async ({ color, ...rest }) => runBridgeCommand("createSolid", { ...rest, color: toAEColor(color) })
+);
+
+server.tool(
+  "set-solid-color",
+  "Change a solid's colour and optionally rename it. This changes it in every comp that uses that solid; the result lists them. To recolour only one comp, use create-solid and replace-layer-source instead.",
+  {
+    solidName: z.string().optional().describe("Solid name."),
+    solidId: z.number().int().optional().describe("Solid id."),
+    color: ColorSchema.optional(),
+    newName: z.string().optional().describe("New name for the solid.")
+  },
+  async ({ color, ...rest }) => runBridgeCommand("setSolidColor", color ? { ...rest, color: toAEColor(color) } : rest)
+);
+
+server.tool(
+  "list-render-templates",
+  "List the render settings and output module templates (presets) available in After Effects.",
+  {},
+  async () => runBridgeCommand("listRenderTemplates", {})
+);
+
+server.tool(
+  "add-to-render-queue",
+  "Add compositions to the render queue with optional render settings and output module templates, writing to an output folder with each file named after its comp. Comps already waiting in the queue are skipped unless skipIfQueued is false.",
+  {
+    compNames: z.array(z.string()).optional().describe("Composition names."),
+    compIds: z.array(z.number().int()).optional().describe("Composition ids."),
+    outputFolder: z.string().describe("Absolute path of the folder to render into (created if missing)."),
+    renderSettingsTemplate: z.string().optional().describe("Render settings template name, from list-render-templates."),
+    outputModuleTemplate: z.string().optional().describe("Output module template name, from list-render-templates."),
+    fileNamePrefix: z.string().optional(),
+    fileNameSuffix: z.string().optional(),
+    skipIfQueued: z.boolean().optional().describe("Default true.")
+  },
+  async (args) => runBridgeCommand("addToRenderQueue", args, 60000)
+);
+
+server.tool(
+  "get-render-queue",
+  "Show the render queue: each item's comp, status and output paths.",
+  {},
+  async () => runBridgeCommand("getRenderQueue", {})
+);
+
+server.tool(
+  "start-render",
+  "Render everything queued in the render queue. After Effects is busy until it finishes. If the wait runs out the render keeps going; check later with get-render-queue.",
+  {
+    waitSeconds: z.number().int().positive().max(3600).optional().describe("How long to wait for the render to finish before returning. Default 600.")
+  },
+  async ({ waitSeconds }) => {
+    const res = await runBridgeCommand("startRender", {}, (waitSeconds ?? 600) * 1000);
+    if (res.isError && res.content[0].text.includes("Timed out")) {
+      return {
+        content: [{ type: "text" as const, text: "The render started but hasn't finished yet. After Effects is still rendering; use get-render-queue later to check progress." }],
+        isError: false
+      };
+    }
+    return res;
+  }
+);
+
+server.tool(
+  "run-script-file",
+  "Run an ExtendScript (.jsx) file from the 'scripts' folder next to the open After Effects project, as one undo step. The script can read MCP_ARGS and return a value (its last expression, or by setting MCP_RESULT), which comes back as the result. Use it for multi-step jobs the other tools don't cover.",
+  {
+    fileName: z.string().describe("File name inside the project's scripts folder, e.g. \"build_placeholder_comps.jsx\"."),
+    args: z.record(z.string(), z.unknown()).optional().describe("Values passed to the script as MCP_ARGS."),
+    waitSeconds: z.number().int().positive().max(3600).optional().describe("How long to wait for the script. Default 120.")
+  },
+  async ({ fileName, args, waitSeconds }) => runBridgeCommand("runScriptFile", { fileName, args: args ?? {} }, (waitSeconds ?? 120) * 1000)
+);
+
+// --- END BUILD TOOLS ---
 
 // Start the MCP server
 async function main() {

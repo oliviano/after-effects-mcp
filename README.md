@@ -216,6 +216,34 @@ You can animate layers with:
 | `deleteLayer`               | Delete a layer                        |
 | `setLayerMask`              | Create/modify layer masks             |
 
+### 🏗 Build tools
+
+These tools address comps, layers and solids by **name or id** (not project-panel index), and wait for After Effects to finish, returning the result directly (no `get-results` call needed). Each change is a single undo step.
+
+| Command                     | Description                            |
+|-----------------------------|----------------------------------------|
+| `get-layer-info`            | List a comp's layers with their sources (comp, solid, footage) and solid colours |
+| `duplicate-composition`     | Duplicate a comp under a new name, optionally into a project folder |
+| `replace-layer-source`      | Swap a layer's source for another comp or footage item, keeping transforms and effects |
+| `create-solid`              | Create a solid project item (hex or RGB colour) to swap into layers |
+| `set-solid-color`           | Recolour/rename a solid (affects every comp using it; returns which) |
+| `list-render-templates`     | List render settings and output module templates |
+| `add-to-render-queue`       | Queue comps with templates, rendering to a folder with files named after each comp |
+| `get-render-queue`          | Show queued items, status and output paths |
+| `start-render`              | Render the queue (After Effects is busy until it finishes) |
+| `run-script-file`           | Run a `.jsx` from the `scripts` folder next to the open project |
+
+#### Running your own scripts
+
+`run-script-file` only runs `.jsx`/`.js` files inside a folder called `scripts` next to the saved `.aep` file. The script runs as one undo step and can:
+
+- read the values passed in `args` from the global `MCP_ARGS`;
+- return a result as its last expression, or by setting the global `MCP_RESULT`. Returning an object with an `error` field marks the call as failed.
+
+Avoid `alert()` when a script runs through MCP: the popup blocks the bridge until someone dismisses it. A script can check `typeof MCP_ARGS !== "undefined"` to know whether it's running through MCP.
+
+After changing the bridge panel (`src/scripts/mcp-bridge-auto.jsx`), run `npm run build` and `npm run install-bridge` again, then close and reopen the panel in After Effects.
+
 ## 👨‍💻 For Developers
 
 ### 🧩 Project Structure

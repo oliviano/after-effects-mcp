@@ -1460,38 +1460,383 @@ function listCompositions() {
     return JSON.stringify(result, null, 2);
 }
 
-function getLayerInfo() {
-    var project = app.project;
-    var result = {
-        layers: []
-    };
-    
-    // Get the active composition
-    var activeComp = null;
-    if (app.project.activeItem instanceof CompItem) {
-        activeComp = app.project.activeItem;
-    } else {
-        return JSON.stringify({ error: "No active composition" }, null, 2);
+function getLayerInfo(args) {
+    args = args || {};
+    var comp = null;
+    try {
+        if (args.compName || args.compId !== undefined) {
+            comp = bt_findItem(args.compName, args.compId, bt_isComp, "composition");
+        } else if (app.project.activeItem instanceof CompItem) {
+            comp = app.project.activeItem;
+        } else {
+            return JSON.stringify({ error: "No active composition. Give compName or compId." }, null, 2);
+        }
+    } catch (e) {
+        return JSON.stringify({ status: "error", message: e.toString() }, null, 2);
     }
-    
-    // Loop through layers in the active composition
-    for (var i = 1; i <= activeComp.numLayers; i++) {
-        var layer = activeComp.layer(i);
+
+    var result = { composition: { id: comp.id, name: comp.name }, layers: [] };
+    for (var i = 1; i <= comp.numLayers; i++) {
+        var layer = comp.layer(i);
         var layerInfo = {
             index: layer.index,
             name: layer.name,
             enabled: layer.enabled,
             locked: layer.locked,
             threeDLayer: layer.threeDLayer,
-            position: layer.property("Position").value,
+            position: layer.property("Position") ? layer.property("Position").value : null,
             inPoint: layer.inPoint,
             outPoint: layer.outPoint
         };
-        
+        if (layer.source) {
+            layerInfo.source = { id: layer.source.id, name: layer.source.name, type: bt_itemType(layer.source) };
+            if (bt_isSolid(layer.source)) layerInfo.source.color = layer.source.mainSource.color;
+        }
         result.layers.push(layerInfo);
     }
-    
     return JSON.stringify(result, null, 2);
+}
+
+// --- Build tools: comps, layer sources, solids, render queue, script files ---
+// All of these take names (or ids) rather than project-panel indexes, so they keep
+// working when items are added or reordered. Each one is a single undo step.
+
+function bt_findItem(name, id, test, label) {
+    var matches = [];
+    var useId = (id !== undefined && id !== null);
+    for (var i = 1; i <= app.project.numItems; i++) {
+        var it = app.project.item(i);
+        if (test && !test(it)) continue;
+        if (useId) {
+            if (it.id === id) return it;
+        } else if (name && it.name === name) {
+            matches.push(it);
+        }
+    }
+    if (useId) throw new Error("No " + label + " with id " + id);
+    if (!name) throw new Error("Give the " + label + "'s name or id");
+    if (matches.length === 0) throw new Error("No " + label + " named '" + name + "'");
+    if (matches.length > 1) throw new Error(matches.length + " " + label + "s are named '" + name + "'. Use the id instead.");
+    return matches[0];
+}
+
+function bt_findByNameOrNull(name, test) {
+    for (var i = 1; i <= app.project.numItems; i++) {
+        var it = app.project.item(i);
+        if (it.name === name && (!test || test(it))) return it;
+    }
+    return null;
+}
+
+function bt_isComp(it) { return it instanceof CompItem; }
+function bt_isSolid(it) { return it instanceof FootageItem && it.mainSource instanceof SolidSource; }
+function bt_isAV(it) { return it instanceof CompItem || it instanceof FootageItem; }
+function bt_isFolder(it) { return it instanceof FolderItem; }
+
+function bt_itemType(it) {
+    if (it instanceof CompItem) return "composition";
+    if (bt_isSolid(it)) return "solid";
+    if (it instanceof FootageItem) return "footage";
+    if (it instanceof FolderItem) return "folder";
+    return "unknown";
+}
+
+function bt_folder(name) {
+    var f = bt_findByNameOrNull(name, bt_isFolder);
+    return f ? f : app.project.items.addFolder(name);
+}
+
+function bt_findLayer(comp, layerIndex, layerName) {
+    if (layerIndex !== undefined && layerIndex !== null) {
+        if (layerIndex < 1 || layerIndex > comp.numLayers) throw new Error("Layer index " + layerIndex + " is out of range in '" + comp.name + "' (it has " + comp.numLayers + " layers)");
+        return comp.layer(layerIndex);
+    }
+    if (!layerName) throw new Error("Give the layer's index or name");
+    var found = null, count = 0;
+    for (var i = 1; i <= comp.numLayers; i++) {
+        if (comp.layer(i).name === layerName) { if (!found) found = comp.layer(i); count++; }
+    }
+    if (!found) throw new Error("No layer named '" + layerName + "' in '" + comp.name + "'");
+    if (count > 1) throw new Error(count + " layers are named '" + layerName + "' in '" + comp.name + "'. Use the layer index instead.");
+    return found;
+}
+
+function bt_compSummary(c) {
+    return { id: c.id, name: c.name, width: c.width, height: c.height, duration: c.duration,
+             frameRate: c.frameRate, numLayers: c.numLayers, folder: c.parentFolder ? c.parentFolder.name : null };
+}
+
+function bt_ok(obj) { obj.status = "success"; return JSON.stringify(obj, null, 2); }
+function bt_err(e) { return JSON.stringify({ status: "error", message: e.toString(), line: e.line }, null, 2); }
+
+function bt_rqStatus(s) {
+    if (s === RQItemStatus.QUEUED) return "queued";
+    if (s === RQItemStatus.NEEDS_OUTPUT) return "needs_output";
+    if (s === RQItemStatus.UNQUEUED) return "unqueued";
+    if (s === RQItemStatus.RENDERING) return "rendering";
+    if (s === RQItemStatus.USER_STOPPED) return "user_stopped";
+    if (s === RQItemStatus.ERR_STOPPED) return "error_stopped";
+    if (s === RQItemStatus.DONE) return "done";
+    if (s === RQItemStatus.WILL_CONTINUE) return "will_continue";
+    return String(s);
+}
+
+function bt_contains(arr, val) {
+    for (var i = 0; i < arr.length; i++) if (arr[i] === val) return true;
+    return false;
+}
+
+// Temporarily add a render queue item so its template lists can be read.
+function bt_withTempRQItem(fn) {
+    var tempComp = app.project.items.addComp("__mcp_temp_comp", 16, 16, 1, 1, 1);
+    var item = null;
+    try {
+        item = app.project.renderQueue.items.add(tempComp);
+        return fn(item);
+    } finally {
+        if (item) item.remove();
+        tempComp.remove();
+    }
+}
+
+// --- duplicateComposition ---
+function duplicateComposition(args) {
+    try {
+        var src = bt_findItem(args.compName, args.compId, bt_isComp, "composition");
+        if (args.newName && args.skipIfExists !== false) {
+            var existing = bt_findByNameOrNull(args.newName, bt_isComp);
+            if (existing) {
+                return bt_ok({ created: false, message: "A composition named '" + args.newName + "' already exists, so nothing was duplicated.",
+                               composition: bt_compSummary(existing) });
+            }
+        }
+        app.beginUndoGroup("MCP: Duplicate composition");
+        try {
+            var dup = src.duplicate();
+            if (args.newName) dup.name = args.newName;
+            if (args.folderName) dup.parentFolder = bt_folder(args.folderName);
+        } finally { app.endUndoGroup(); }
+        return bt_ok({ created: true, source: { id: src.id, name: src.name }, composition: bt_compSummary(dup) });
+    } catch (e) { return bt_err(e); }
+}
+
+// --- replaceLayerSource ---
+function replaceLayerSource(args) {
+    try {
+        var comp = bt_findItem(args.compName, args.compId, bt_isComp, "composition");
+        var layer = bt_findLayer(comp, args.layerIndex, args.layerName);
+        if (!layer.source) throw new Error("Layer '" + layer.name + "' has no source to replace (text, shape, camera and light layers can't be swapped)");
+        var newSource = bt_findItem(args.sourceName, args.sourceId, bt_isAV, "composition or footage item");
+        if (newSource === comp) throw new Error("A composition can't contain itself");
+        var oldSource = layer.source;
+        app.beginUndoGroup("MCP: Replace layer source");
+        try {
+            var wasLocked = layer.locked;
+            layer.locked = false;
+            layer.replaceSource(newSource, args.fixExpressions === true);
+            layer.locked = wasLocked;
+        } finally { app.endUndoGroup(); }
+        return bt_ok({ composition: comp.name, layer: { index: layer.index, name: layer.name },
+                       oldSource: { id: oldSource.id, name: oldSource.name, type: bt_itemType(oldSource) },
+                       newSource: { id: newSource.id, name: newSource.name, type: bt_itemType(newSource) } });
+    } catch (e) { return bt_err(e); }
+}
+
+// --- createSolid: a solid project item, not placed in any comp ---
+function createSolid(args) {
+    try {
+        if (!args.name) throw new Error("Give the solid a name");
+        if (args.reuseExisting !== false) {
+            var existing = bt_findByNameOrNull(args.name, bt_isSolid);
+            if (existing) {
+                return bt_ok({ created: false, message: "A solid named '" + args.name + "' already exists, so it was reused.",
+                               solid: { id: existing.id, name: existing.name, color: existing.mainSource.color,
+                                        width: existing.width, height: existing.height } });
+            }
+        }
+        var w = args.width, h = args.height;
+        if (!w || !h) {
+            var ac = app.project.activeItem;
+            w = w || (ac instanceof CompItem ? ac.width : 1920);
+            h = h || (ac instanceof CompItem ? ac.height : 1080);
+        }
+        var par = args.pixelAspect || 1;
+        var color = args.color || [0.5, 0.5, 0.5];
+        var solid;
+        app.beginUndoGroup("MCP: Create solid");
+        try {
+            var tempComp = app.project.items.addComp("__mcp_temp_comp", w, h, par, 1, 30);
+            var tmpLayer = tempComp.layers.addSolid(color, args.name, w, h, par, 1);
+            solid = tmpLayer.source;
+            tempComp.remove();
+            if (args.folderName) solid.parentFolder = bt_folder(args.folderName);
+        } finally { app.endUndoGroup(); }
+        return bt_ok({ created: true, solid: { id: solid.id, name: solid.name, color: solid.mainSource.color,
+                                                width: solid.width, height: solid.height,
+                                                folder: solid.parentFolder ? solid.parentFolder.name : null } });
+    } catch (e) { return bt_err(e); }
+}
+
+// --- setSolidColor: recolours a solid item, so every comp using it changes ---
+function setSolidColor(args) {
+    try {
+        var solid = bt_findItem(args.solidName, args.solidId, bt_isSolid, "solid");
+        var oldColor = solid.mainSource.color;
+        app.beginUndoGroup("MCP: Set solid color");
+        try {
+            if (args.color) solid.mainSource.color = args.color;
+            if (args.newName) solid.name = args.newName;
+        } finally { app.endUndoGroup(); }
+        var used = [];
+        var u = solid.usedIn;
+        for (var i = 0; i < u.length; i++) used.push(u[i].name);
+        return bt_ok({ solid: { id: solid.id, name: solid.name, oldColor: oldColor, color: solid.mainSource.color },
+                       usedIn: used });
+    } catch (e) { return bt_err(e); }
+}
+
+// --- listRenderTemplates ---
+function listRenderTemplates(args) {
+    try {
+        var out = bt_withTempRQItem(function (item) {
+            return { renderSettingsTemplates: item.templates, outputModuleTemplates: item.outputModule(1).templates };
+        });
+        return bt_ok(out);
+    } catch (e) { return bt_err(e); }
+}
+
+// --- addToRenderQueue ---
+function addToRenderQueue(args) {
+    try {
+        var names = args.compNames || (args.compName ? [args.compName] : []);
+        var ids = args.compIds || (args.compId !== undefined ? [args.compId] : []);
+        var comps = [];
+        for (var i = 0; i < names.length; i++) comps.push(bt_findItem(names[i], null, bt_isComp, "composition"));
+        for (var j = 0; j < ids.length; j++) comps.push(bt_findItem(null, ids[j], bt_isComp, "composition"));
+        if (!comps.length) throw new Error("Give at least one composition (compNames or compIds)");
+        if (!args.outputFolder) throw new Error("Give an outputFolder (an absolute path)");
+
+        var rs = args.renderSettingsTemplate, om = args.outputModuleTemplate;
+        if (rs || om) {
+            var t = bt_withTempRQItem(function (item) { return { rs: item.templates, om: item.outputModule(1).templates }; });
+            if (rs && !bt_contains(t.rs, rs)) throw new Error("No render settings template called '" + rs + "'. Available: " + t.rs.join(", "));
+            if (om && !bt_contains(t.om, om)) throw new Error("No output module template called '" + om + "'. Available: " + t.om.join(", "));
+        }
+
+        var folder = new Folder(args.outputFolder);
+        if (!folder.exists && !folder.create()) throw new Error("Couldn't create the output folder " + args.outputFolder);
+
+        var rq = app.project.renderQueue;
+        var added = [], skipped = [];
+        app.beginUndoGroup("MCP: Add to render queue");
+        try {
+            for (var k = 0; k < comps.length; k++) {
+                var comp = comps[k];
+                if (args.skipIfQueued !== false) {
+                    var dupItem = null;
+                    for (var r = 1; r <= rq.numItems; r++) {
+                        var ri = rq.item(r);
+                        if (ri.comp === comp && ri.status !== RQItemStatus.DONE) { dupItem = ri; break; }
+                    }
+                    if (dupItem) {
+                        skipped.push({ composition: comp.name, reason: "already in the render queue",
+                                       outputPath: dupItem.outputModule(1).file ? dupItem.outputModule(1).file.fsName : null });
+                        continue;
+                    }
+                }
+                var item = rq.items.add(comp);
+                if (rs) item.applyTemplate(rs);
+                var module = item.outputModule(1);
+                if (om) module.applyTemplate(om);
+                var ext = "";
+                if (module.file) {
+                    var m = module.file.name.match(/\.[^.]+$/);
+                    if (m) ext = m[0];
+                }
+                var base = (args.fileNamePrefix || "") + comp.name + (args.fileNameSuffix || "");
+                module.file = new File(folder.fsName + "/" + base + ext);
+                added.push({ composition: comp.name, outputPath: module.file.fsName });
+            }
+        } finally { app.endUndoGroup(); }
+        return bt_ok({ added: added, skipped: skipped, renderSettingsTemplate: rs || null, outputModuleTemplate: om || null,
+                       queueLength: rq.numItems });
+    } catch (e) { return bt_err(e); }
+}
+
+// --- getRenderQueue ---
+function getRenderQueue(args) {
+    try {
+        var rq = app.project.renderQueue;
+        var items = [];
+        for (var i = 1; i <= rq.numItems; i++) {
+            var it = rq.item(i);
+            var outputs = [];
+            for (var o = 1; o <= it.numOutputModules; o++) {
+                var f = it.outputModule(o).file;
+                outputs.push(f ? f.fsName : null);
+            }
+            items.push({ index: i, composition: it.comp ? it.comp.name : null, status: bt_rqStatus(it.status),
+                         render: it.render, outputs: outputs, elapsedSeconds: it.elapsedSeconds });
+        }
+        return bt_ok({ rendering: rq.rendering, items: items });
+    } catch (e) { return bt_err(e); }
+}
+
+// --- startRender: blocks After Effects until the queue finishes ---
+function startRender(args) {
+    try {
+        var rq = app.project.renderQueue;
+        var queued = 0;
+        for (var i = 1; i <= rq.numItems; i++) if (rq.item(i).status === RQItemStatus.QUEUED) queued++;
+        if (!queued) throw new Error("Nothing in the render queue is set to render");
+        var started = new Date().getTime();
+        rq.render();
+        var result = JSON.parse(getRenderQueue({}));
+        result.renderedItems = queued;
+        result.seconds = Math.round((new Date().getTime() - started) / 1000);
+        return JSON.stringify(result, null, 2);
+    } catch (e) { return bt_err(e); }
+}
+
+// --- runScriptFile: runs a .jsx from the 'scripts' folder next to the open project ---
+// The script receives MCP_ARGS and can return a value (its last expression) or set MCP_RESULT.
+function runScriptFile(args) {
+    try {
+        if (!app.project.file) throw new Error("Save the project first: scripts are read from a 'scripts' folder next to the .aep file");
+        var scriptsFolder = new Folder(app.project.file.parent.fsName + "/scripts");
+        if (!scriptsFolder.exists) throw new Error("There's no scripts folder next to the project (" + scriptsFolder.fsName + ")");
+        var name = String(args.fileName || "");
+        if (!name) throw new Error("Give the script's file name");
+        if (name.indexOf("..") !== -1 || name.charAt(0) === "/" || name.charAt(0) === "~" || name.indexOf("\\") !== -1 || name.indexOf(":") !== -1) {
+            throw new Error("The file name must be relative to the scripts folder, without '..'");
+        }
+        if (!/\.(jsx|js)$/i.test(name)) throw new Error("Only .jsx or .js files can be run");
+        var file = new File(scriptsFolder.fsName + "/" + name);
+        if (file.fsName.indexOf(scriptsFolder.fsName + "/") !== 0) throw new Error("The file must be inside " + scriptsFolder.fsName);
+        if (!file.exists) throw new Error("No script called " + name + " in " + scriptsFolder.fsName);
+
+        $.global.MCP_ARGS = args.args || {};
+        $.global.MCP_RESULT = undefined;
+        var ret;
+        app.beginUndoGroup("MCP: Run " + file.name);
+        try {
+            ret = $.evalFile(file);
+        } finally {
+            app.endUndoGroup();
+        }
+        var out = ($.global.MCP_RESULT !== undefined) ? $.global.MCP_RESULT : ret;
+        var safe;
+        try { safe = (out === undefined) ? null : JSON.parse(JSON.stringify(out)); } catch (se) { safe = String(out); }
+        if (safe && typeof safe === "object" && safe.error) {
+            return JSON.stringify({ status: "error", message: String(safe.error), script: file.fsName, result: safe }, null, 2);
+        }
+        return bt_ok({ script: file.fsName, result: safe });
+    } catch (e) {
+        return JSON.stringify({ status: "error", message: e.toString(), line: e.line, file: e.fileName ? String(e.fileName) : null }, null, 2);
+    } finally {
+        $.global.MCP_ARGS = undefined;
+        $.global.MCP_RESULT = undefined;
+    }
 }
 
 // Execute command
@@ -1513,7 +1858,7 @@ function executeCommand(command, args) {
                 result = listCompositions();
                 break;
             case "getLayerInfo":
-                result = getLayerInfo();
+                result = getLayerInfo(args);
                 break;
             case "createComposition":
                 logToPanel("Calling createComposition function...");
@@ -1594,6 +1939,51 @@ function executeCommand(command, args) {
                 logToPanel("Calling setLayerMask function...");
                 result = setLayerMask(args);
                 logToPanel("Returned from setLayerMask.");
+                break;
+            case "duplicateComposition":
+                logToPanel("Calling duplicateComposition function...");
+                result = duplicateComposition(args);
+                logToPanel("Returned from duplicateComposition.");
+                break;
+            case "replaceLayerSource":
+                logToPanel("Calling replaceLayerSource function...");
+                result = replaceLayerSource(args);
+                logToPanel("Returned from replaceLayerSource.");
+                break;
+            case "createSolid":
+                logToPanel("Calling createSolid function...");
+                result = createSolid(args);
+                logToPanel("Returned from createSolid.");
+                break;
+            case "setSolidColor":
+                logToPanel("Calling setSolidColor function...");
+                result = setSolidColor(args);
+                logToPanel("Returned from setSolidColor.");
+                break;
+            case "listRenderTemplates":
+                logToPanel("Calling listRenderTemplates function...");
+                result = listRenderTemplates(args);
+                logToPanel("Returned from listRenderTemplates.");
+                break;
+            case "addToRenderQueue":
+                logToPanel("Calling addToRenderQueue function...");
+                result = addToRenderQueue(args);
+                logToPanel("Returned from addToRenderQueue.");
+                break;
+            case "getRenderQueue":
+                logToPanel("Calling getRenderQueue function...");
+                result = getRenderQueue(args);
+                logToPanel("Returned from getRenderQueue.");
+                break;
+            case "startRender":
+                logToPanel("Calling startRender function...");
+                result = startRender(args);
+                logToPanel("Returned from startRender.");
+                break;
+            case "runScriptFile":
+                logToPanel("Calling runScriptFile function...");
+                result = runScriptFile(args);
+                logToPanel("Returned from runScriptFile.");
                 break;
             default:
                 result = JSON.stringify({ error: "Unknown command: " + command });
