@@ -1998,8 +1998,11 @@ function executeCommand(command, args) {
         try {
             var resultObj = JSON.parse(resultString);
             // Add a timestamp to help identify if we're getting fresh results
-            resultObj._responseTimestamp = new Date().toISOString();
+            // Tag the command first: ExtendScript has no Date.toISOString, so the
+            // timestamp line used to throw and leave results untagged.
             resultObj._commandExecuted = command;
+            var now = new Date();
+            resultObj._responseTimestamp = (typeof now.toISOString === "function") ? now.toISOString() : now.toUTCString();
             resultString = JSON.stringify(resultObj, null, 2);
             logToPanel("Added timestamp to result JSON for tracking freshness.");
         } catch (parseError) {

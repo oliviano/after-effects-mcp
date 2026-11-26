@@ -88,7 +88,14 @@ async function waitForBridgeResult(expectedCommand?: string, timeoutMs: number =
           lastSize = content.length;
           try {
             const parsed = JSON.parse(content);
-            if (!expectedCommand || parsed._commandExecuted === expectedCommand) {
+            // Skip the placeholder written by clearResultsFile()
+            if (parsed.status === "waiting") {
+              // keep polling
+            } else if (!expectedCommand || parsed._commandExecuted === expectedCommand) {
+              return content;
+            } else if (parsed._commandExecuted === undefined) {
+              // Older panels can't tag results (see executeCommand); callers clear the
+              // result file before queuing, so any fresh result belongs to this command.
               return content;
             }
             // Errors thrown inside the panel's executeCommand are written without _commandExecuted
